@@ -1,0 +1,23 @@
+bash run.sh [параметры]
+build/release/lil_benchmark [параметры] — только измерения
+
+Скрипт проверяет выбранные индексы в Debug с санитайзерами и в Release.
+После тестов lil_benchmark выполняет по два повтора каждой нагрузки.
+Read-only — 100% find. Mixed — 80% lower_bound, 10% insert и 10% remove.
+В индексе изначально половина ключей. Все операции выбирают ключи из всего набора.
+
+  -i, --index     Индексы через запятую. По умолчанию student. Также map, btree, alex (если доступен)
+  -k, --keyset    Один набор. По умолчанию books64. Файлы — books64, osm64, wiki64, fb64
+                  Генераторы — uniform32, linear32, uniform64, normal64, lognormal64, linear64
+  -w, --workload  Одно распределение. По умолчанию uniform. Также zipf, xy90, xy99, xy9999
+  --layout        Размещение горячих ключей для zipf и xy. По умолчанию shuffled, также left и right
+  --size N        От 2 ключей. По умолчанию весь набор (200 млн, для wiki64 — 90 437 011)
+  --query Q       Операций за повтор. Положительное число, кратное 10. По умолчанию 100 млн при любом N
+  --help          Показать справку
+
+Только проверки           bash build.sh
+Полный запуск на Books    bash download.sh books64 && bash run.sh
+Небольшое сравнение       bash run.sh -i student,btree -k uniform64 --size 20000 --query 10000
+
+CSV идёт в stdout. Скрипт также сохраняет его в build/results.csv.
+Ход проверки и таблица скоростей выводятся в stderr.

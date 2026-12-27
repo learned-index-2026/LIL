@@ -1,0 +1,144 @@
+name: C++ checks
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.cxx }} / Debug and Release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++-22]
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Verify pinned dependencies
+        run: |
+          test "$(uname -m)" = x86_64
+          for module in third_party/{alex,stx-btree}; do
+            test "$(git -C "$module" rev-parse HEAD)" = "$(git rev-parse "HEAD:$module")"
+          done
+
+      - name: Install Clang runtimes
+        if: matrix.cxx == 'clang++-22'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-rt-22-dev
+
+      - name: Check script arguments and default profiles
+        run: bash tests/check_scripts.sh
+
+      - name: Check selected indexes in Debug and Release
+        run: |
+          ./run.sh -i map,student,btree,alex -k uniform64 --size 20000 --query 10000 > results.csv
+          cmp results.csv build/results.csv
+          ./run.sh --help | diff -u - <(build/release/lil_benchmark --help)
+          awk -F, '
+            BEGIN { split("map student btree alex", names, " ") }
+            NR == 1 { next }
+            {
+              i = NR - 2
+              if ($3 != 10000 || $4 != 10000 || $10 != names[1 + int(i / 4)] ||
+                  $11 != 1 + i % 2 || $12 != 2 || $13 != "OK" || $22 + $23 + $24 != $21) exit 1
+              if (i % 4 < 2) {
+                if ($8 != "readonly" || $20 != "find" || $21 != 10000) exit 1
+              } else if ($8 != "80-10-10" || $20 != "lower_bound" || $21 != 8000 ||
+                         $25 + $26 != 1000 || $27 + $28 != 1000) exit 1
+              checksums = $17 "," $18 "," $19
+              if (i < 4) expected[i % 4] = checksums
+              if (checksums != expected[i % 4]) exit 1
+            }
+            END { if (NR != 17) exit 1 }
+          ' results.csv
+
+      - name: Check the benchmark and run all tests in sanitized Release
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          # run.sh already ran every IndexTest in both configurations.
+          for mode in debug release; do
+            cmake --build "build/$mode" --target lil_benchmark --parallel 2
+            ctest --test-dir "build/$mode" -E '^Indexes/IndexTest' --no-tests=error --output-on-failure --timeout 180
+          done
+          cmake -S . -B build/release-sanitized -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIL_ENABLE_SANITIZERS=ON
+          cmake --build build/release-sanitized --target lil_tests lil_benchmark check-lsan --parallel 2
+          ctest --test-dir build/release-sanitized --no-tests=error --output-on-failure --timeout 180 \
+            --output-junit "$PWD/build/release-sanitized/results.xml"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: tests-${{ matrix.cxx }}
+          path: |
+            build/*/results.xml
+            build/*/Testing/Temporary/LastTest.log
+          retention-days: 2
+
+  analysis:
+    name: clang-format and clang-tidy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Configure analysis
+        run: |
+          cmake -S . -B build/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++-22 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Check formatting
+        run: cmake --build build/debug --target format-check
+
+      - name: Validate clang-tidy configuration
+        run: clang-tidy-22 --verify-config
+
+      - name: Run clang-tidy
+        run: |
+          run-clang-tidy-22 -quiet -p build/debug -clang-tidy-binary clang-tidy-22 \
+            "^$GITHUB_WORKSPACE/(src|tests)/" 2>&1 | tee build/debug/clang-tidy.log
+
+      - name: Coverage of index adapters
+        if: github.repository == 'learned-index-2026/LIL'
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/test-%p.profraw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-22 libclang-rt-22-dev
+          cmake -S . -B build/debug -DLIL_ENABLE_COVERAGE=ON
+          cmake --build build/debug --target lil_tests lil_benchmark --parallel 2
+          ctest --test-dir build/debug --no-tests=error --output-on-failure -E 'IndexTest.Stress/'
+          llvm-profdata-22 merge -sparse build/test-*.profraw -o build/coverage.profdata
+          llvm-cov-22 report build/debug/lil_tests -instr-profile=build/coverage.profdata \
+            -ignore-filename-regex='(^|/)third_party/' src/public src/core | tee build/coverage.txt
+          for path in map/map_index alex/alex_index btree/btree_index student/my_index; do
+            grep -Fq "core/$path.cpp" build/coverage.txt
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: analysis
+          path: |
+            build/debug/clang-tidy.log
+            build/coverage.txt
+          retention-days: 2
